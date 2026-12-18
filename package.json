@@ -8,7 +8,9 @@
     "build": "bun run scripts/build.ts",
     "start": "bun run src/server.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bench:seed": "bun run scripts/bench/seed.ts",
+    "bench": "bun run scripts/bench/run.ts"
   },
   "dependencies": {
     "@fontsource-variable/public-sans": "^5.2.8",
