@@ -47,6 +47,7 @@ process.env.OBS_DATA_DIR = dataDir;
 const { DB_PATH, db, listSources } = await import('../../src/server/db');
 const { ingestPayload } = await import('../../src/server/collector');
 const { handleApi } = await import('../../src/server');
+const { runPerKey } = await import('../../src/server/pool');
 
 // ---------- helpers ----------
 
@@ -157,23 +158,39 @@ interface SweepResult {
   same: number;
 }
 
-async function runSweepPass(label: string, payloads: { source: (typeof sources)[number]; text: string }[]): Promise<SweepResult> {
+async function runSweepPass(
+  label: string,
+  payloads: { source: (typeof sources)[number]; text: string }[],
+  pooled = false,
+): Promise<SweepResult> {
   const probe = startLagProbe();
   const t0 = performance.now();
-  // Identical shape to sweepDue/checkAll today: unbounded Promise.all.
-  const results = await Promise.all(
-    payloads.map((item) =>
-      ingestPayload(item.source, {
-        rawText: item.text,
-        capturedAt: new Date().toISOString(),
-        detectedAt: new Date().toISOString(),
-        kind: 'capture',
-        note: null,
-        httpStatus: 200,
-        url: item.source.url,
-      }),
-    ),
-  );
+  const ingest = (item: { source: (typeof sources)[number]; text: string }) =>
+    ingestPayload(item.source, {
+      rawText: item.text,
+      capturedAt: new Date().toISOString(),
+      detectedAt: new Date().toISOString(),
+      kind: 'capture',
+      note: null,
+      httpStatus: 200,
+      url: item.source.url,
+    });
+  // Legacy = the pre-Phase-1 sweepDue shape (unbounded Promise.all);
+  // pooled = current code: runPerKey with 16 slots, one check per host.
+  const results = pooled
+    ? await runPerKey(
+        payloads,
+        (item) => {
+          try {
+            return new URL(item.source.url).host.toLowerCase();
+          } catch {
+            return item.source.id;
+          }
+        },
+        16,
+        ingest,
+      )
+    : await Promise.all(payloads.map(ingest));
   const wallMs = performance.now() - t0;
   // The sweep above blocks the event loop synchronously, so the interval
   // callback is still queued: yield a macrotask before reading the probe.
@@ -187,39 +204,56 @@ async function runSweepPass(label: string, payloads: { source: (typeof sources)[
   return { wallMs, lagMaxMs: lag.maxLagMs, lagMeanMs: lag.meanLagMs, changed, same };
 }
 
+function buildPayloads(version: number): { source: (typeof sources)[number]; text: string }[] {
+  return sources.slice(0, sweepCap).flatMap((source) => {
+    const index = sourceIndexFor(source.id);
+    if (index === null) return [];
+    const recs = buildVersion(manifest.seed, index, manifest.records, version);
+    return [{ source, text: payloadText(recs) }];
+  });
+}
+
 let sweepA: SweepResult | null = null;
 let sweepB: SweepResult | null = null;
+let sweepC: SweepResult | null = null;
 if (runSweep) {
   console.log('Running sweep benchmark…');
   // What a real check would fetch next: version K+1 for every source.
-  const payloads = sources.slice(0, sweepCap).flatMap((source) => {
-    const index = sourceIndexFor(source.id);
-    if (index === null) return [];
-    const recs = buildVersion(manifest.seed, index, manifest.records, manifest.versions + 1);
-    return [{ source, text: payloadText(recs) }];
-  });
-  sweepA = await runSweepPass('changed', payloads);
+  const payloads = buildPayloads(manifest.versions + 1);
+  sweepA = await runSweepPass('changed, legacy', payloads);
   // Re-ingesting the identical payloads exercises the hash short-circuit path.
-  sweepB = await runSweepPass('unchanged', payloads);
+  sweepB = await runSweepPass('no-op, legacy', payloads);
+  // Fresh version K+2 through the current pooled scheduler.
+  sweepC = await runSweepPass('changed, pooled', buildPayloads(manifest.versions + 2), true);
   rows.push({
-    name: 'sweep wall (all changed)',
+    name: 'sweep wall (changed, legacy)',
     value: fmtMs(sweepA.wallMs),
     detail: `${sweepA.changed} changed, max event-loop lag ${fmtMs(sweepA.lagMaxMs)}`,
   });
   rows.push({
-    name: 'sweep wall (all no-op)',
+    name: 'sweep wall (changed, pooled)',
+    value: fmtMs(sweepC.wallMs),
+    detail: `${sweepC.changed} changed, max lag ${fmtMs(sweepC.lagMaxMs)} · 16 slots, 1/host`,
+  });
+  rows.push({
+    name: 'sweep wall (no-op, legacy)',
     value: fmtMs(sweepB.wallMs),
     detail: `${sweepB.same} hash-matched, max lag ${fmtMs(sweepB.lagMaxMs)}`,
   });
   rows.push({
-    name: 'event-loop stall during sweep',
+    name: 'event-loop stall (legacy sweep)',
     value: fmtMs(sweepA.lagMaxMs),
     detail: `mean ${fmtMs(sweepA.lagMeanMs)} — API is frozen this long`,
   });
-  if (sweepA.wallMs > 0) {
+  rows.push({
+    name: 'event-loop stall (pooled sweep)',
+    value: fmtMs(sweepC.lagMaxMs),
+    detail: `mean ${fmtMs(sweepC.lagMeanMs)} — worst single-source hiccup`,
+  });
+  if (sweepC.wallMs > 0) {
     rows.push({
-      name: 'sources/sec (changed)',
-      value: ((sweepA.wallMs / 1000 ? sources.slice(0, sweepCap).length / (sweepA.wallMs / 1000) : 0).toFixed(1)),
+      name: 'sources/sec (pooled, changed)',
+      value: (sources.slice(0, sweepCap).length / (sweepC.wallMs / 1000)).toFixed(1),
       detail: '',
     });
   }
