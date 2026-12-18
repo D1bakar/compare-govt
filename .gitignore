@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Local database, raw snapshots and runtime data
+data/
+
+# Tooling / local screenshots
+.freebuff/
+shots/
+
+# Logs and OS junk
+*.log
+.DS_Store
+Thumbs.db
