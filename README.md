@@ -25,6 +25,8 @@ bun run build       # Bundle client assets into dist/
 bun run start       # Start server on http://127.0.0.1:8787 (or PORT env var)
 bun run typecheck   # Run TypeScript check
 bun test            # Run automated unit and API tests
+bun run bench:seed  # Seed a synthetic scratch DB (bench/scratch, gitignored)
+bun run bench       # Run the performance benchmark against it (see docs/benchmarks.md)
 ```
 
 ## REST API Overview
