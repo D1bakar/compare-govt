@@ -132,10 +132,12 @@ db.run(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_snapshots_source ON snapshots(source_id, version DESC);
+  CREATE INDEX IF NOT EXISTS idx_snapshots_captured ON snapshots(source_id, captured_at DESC);
   CREATE INDEX IF NOT EXISTS idx_changes_source ON changes(source_id, detected_at DESC);
   CREATE INDEX IF NOT EXISTS idx_changes_detected ON changes(detected_at DESC);
   CREATE INDEX IF NOT EXISTS idx_alerts_source ON alerts(source_id);
   CREATE INDEX IF NOT EXISTS idx_deliveries_source ON alert_deliveries(source_id, delivered_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_sources_due ON sources(next_check_at) WHERE paused = 0;
 `);
 
 function ensureColumn(table: string, column: string, definition: string): void {
@@ -210,6 +212,15 @@ function mapSource(row: any): Source {
 
 export function listSources(): Source[] {
   return (db.query('SELECT * FROM sources ORDER BY builtin DESC, created_at ASC, rowid ASC').all() as any[]).map(mapSource);
+}
+
+/** Sources due for a check, served by the partial index on (next_check_at). */
+export function listDueSources(now: string): Source[] {
+  return (
+    db
+      .query('SELECT * FROM sources WHERE paused = 0 AND (next_check_at IS NULL OR next_check_at <= ?) ORDER BY next_check_at ASC')
+      .all(now) as any[]
+  ).map(mapSource);
 }
 
 export function getSource(id: string): Source | null {
@@ -785,7 +796,73 @@ export function summarizeSource(source: Source, now = new Date()): SourceSummary
 }
 
 export function listSourceSummaries(now = new Date()): SourceSummary[] {
-  return listSources().map((source) => summarizeSource(source, now));
+  // Constant query count (5 grouped queries) regardless of source count;
+  // the previous implementation ran ~7 queries per source.
+  const days = 14;
+  const keys = dayKeys(days, now);
+  const since = `${keys[0]}T00:00:00.000Z`;
+  const monthAgo = new Date(now.getTime() - 30 * 86400000).toISOString();
+
+  const snapshotCounts = new Map<string, { n: number; backfill: number }>();
+  const snapRows = db
+    .query(
+      `SELECT source_id, COUNT(*) AS n, SUM(CASE WHEN kind = 'backfill' THEN 1 ELSE 0 END) AS backfill
+       FROM snapshots GROUP BY source_id`,
+    )
+    .all() as any[];
+  for (const row of snapRows) snapshotCounts.set(row.source_id, { n: row.n, backfill: row.backfill ?? 0 });
+
+  const latestCounts = new Map<string, number>();
+  const latestRows = db
+    .query(
+      `WITH latest AS (SELECT source_id, MAX(version) AS v FROM snapshots GROUP BY source_id)
+       SELECT s.source_id AS source_id, s.record_count AS record_count
+       FROM snapshots s JOIN latest l ON l.source_id = s.source_id AND l.v = s.version`,
+    )
+    .all() as any[];
+  for (const row of latestRows) latestCounts.set(row.source_id, row.record_count ?? 0);
+
+  const changeCounts = new Map<string, { n: number; n30: number }>();
+  const changeRows = db
+    .query(
+      `SELECT source_id, COUNT(*) AS n, SUM(CASE WHEN detected_at >= ? THEN 1 ELSE 0 END) AS n30
+       FROM changes GROUP BY source_id`,
+    )
+    .all(monthAgo) as any[];
+  for (const row of changeRows) changeCounts.set(row.source_id, { n: row.n, n30: row.n30 ?? 0 });
+
+  const dayRows = new Map<string, any[]>();
+  const activityRows = db
+    .query(
+      `SELECT source_id, substr(detected_at, 1, 10) AS day,
+              SUM(added) AS added, SUM(modified) AS modified, SUM(removed) AS removed
+       FROM changes WHERE detected_at >= ? GROUP BY source_id, day`,
+    )
+    .all(since) as any[];
+  for (const row of activityRows) {
+    const list = dayRows.get(row.source_id);
+    if (list) list.push(row);
+    else dayRows.set(row.source_id, [row]);
+  }
+
+  const alertCounts = new Map<string, number>();
+  const alertRows = db.query('SELECT source_id, COUNT(*) AS n FROM alerts WHERE enabled = 1 GROUP BY source_id').all() as any[];
+  for (const row of alertRows) alertCounts.set(row.source_id, row.n);
+
+  return listSources().map((source) => {
+    const snaps = snapshotCounts.get(source.id);
+    const changes = changeCounts.get(source.id);
+    return {
+      ...source,
+      snapshotCount: snaps?.n ?? 0,
+      changeCount: changes?.n ?? 0,
+      recordCount: latestCounts.get(source.id) ?? 0,
+      changeDays: dailySeries(dayRows.get(source.id) ?? [], days, now),
+      count30d: changes?.n30 ?? 0,
+      backfilled: (snaps?.backfill ?? 0) > 0,
+      alertCount: alertCounts.get(source.id) ?? 0,
+    };
+  });
 }
 
 export function getSourceDetail(sourceId: string): SourceDetail | null {
