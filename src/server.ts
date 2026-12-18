@@ -97,7 +97,15 @@ export async function handleApi(request: Request, url: URL): Promise<Response> {
     }
 
     if (pathname === '/api/sources' && method === 'GET') {
-      return json(listSourceSummaries());
+      // Optional pagination: ?limit=&offset= returns a slice plus X-Total-Count.
+      // Without params the full list is returned (backwards compatible).
+      const limitParam = url.searchParams.get('limit');
+      const offsetParam = url.searchParams.get('offset');
+      if (limitParam === null && offsetParam === null) return json(listSourceSummaries());
+      const all = listSourceSummaries();
+      const start = Math.max(0, Number(offsetParam) || 0);
+      const size = Math.min(500, Math.max(1, Number(limitParam) || 100));
+      return json(all.slice(start, start + size), 200, { 'X-Total-Count': String(all.length) });
     }
 
     if (pathname === '/api/sources' && method === 'POST') {
