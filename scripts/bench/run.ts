@@ -323,7 +323,7 @@ if (runApi && sources.length > 0) {
 
 // ---------- report ----------
 
-const title = `Baseline benchmark — ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+const title = `Benchmark run — ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 console.log('');
 console.log(title);
 console.log('─'.repeat(72));
