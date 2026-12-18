@@ -1005,7 +1005,20 @@ export function buildOverview(): OverviewData {
     },
     activity,
     recentChanges: listChanges({ limit: 5 }),
-    sources,
+    // Full summaries (14-day series, descriptions, …) are ~10x larger and
+    // the overview only renders status pins, glyphs and record counts.
+    sources: sources.map((s) => ({
+      id: s.id,
+      name: s.name,
+      status: s.status,
+      paused: s.paused,
+      glyph: s.glyph,
+      color: s.color,
+      jurisdiction: s.jurisdiction,
+      recordCount: s.recordCount,
+      snapshotCount: s.snapshotCount,
+      todayChanges: s.changeDays[s.changeDays.length - 1]?.total ?? 0,
+    })),
   };
 }
 

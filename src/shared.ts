@@ -200,7 +200,23 @@ export interface OverviewData {
   };
   activity: DailyActivity[];
   recentChanges: ChangeEvent[];
-  sources: SourceSummary[];
+  /** Compact source refs — the full SourceSummary list is on /api/sources. */
+  sources: OverviewSourceRef[];
+}
+
+/** What the overview UI actually needs per source; avoids shipping full summaries. */
+export interface OverviewSourceRef {
+  id: string;
+  name: string;
+  status: SourceStatus;
+  paused: boolean;
+  glyph: string;
+  color: string;
+  jurisdiction: string;
+  recordCount: number;
+  snapshotCount: number;
+  /** Change total for the current UTC day (drives the "changed today" pin). */
+  todayChanges: number;
 }
 
 export interface CompareResult {

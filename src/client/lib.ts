@@ -267,14 +267,22 @@ export function compareUrl(params: { source?: string; from: number; to: number }
   return `/compare?${search.toString()}`;
 }
 
-export function sourceStatus(source: { status: string; paused?: boolean; changeDays: { total: number }[] }): {
+export function sourceStatus(source: {
+  status: string;
+  paused?: boolean;
+  /** Full summaries carry the 14-day series; overview refs carry todayChanges. */
+  changeDays?: { total: number }[];
+  todayChanges?: number;
+}): {
   key: 'live' | 'changed' | 'error' | 'pending' | 'paused';
   label: string;
 } {
   if (source.paused) return { key: 'paused', label: 'Paused' };
   if (source.status === 'error') return { key: 'error', label: 'Needs attention' };
   if (source.status === 'pending') return { key: 'pending', label: 'Pending first check' };
-  const today = source.changeDays[source.changeDays.length - 1];
+  const today = source.changeDays
+    ? source.changeDays[source.changeDays.length - 1]
+    : { total: source.todayChanges ?? 0 };
   if (today && today.total > 0) return { key: 'changed', label: 'Changed today' };
   return { key: 'live', label: 'Live' };
 }
