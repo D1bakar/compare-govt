@@ -188,7 +188,14 @@ async function runSweepPass(
           }
         },
         16,
-        ingest,
+        async (item) => {
+          const result = ingest(item);
+          // Model the macrotask yield a real checkSource gets from awaiting
+          // fetch. Without it a pool of synchronous tasks chains microtasks
+          // forever and timers (like the lag probe) never run between items.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return result;
+        },
       )
     : await Promise.all(payloads.map(ingest));
   const wallMs = performance.now() - t0;
