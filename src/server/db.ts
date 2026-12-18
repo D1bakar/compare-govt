@@ -20,7 +20,10 @@ import type {
 } from '../shared';
 import { DATA_DIR, deleteSourceRawFiles, writeCompressedRawSnapshot } from './storage';
 
-export const DB_PATH = path.join(DATA_DIR, 'observatory.db');
+// OBS_DB_PATH overrides the database file location (used by the bench harness).
+export const DB_PATH = process.env.OBS_DB_PATH
+  ? path.resolve(process.env.OBS_DB_PATH)
+  : path.join(DATA_DIR, 'observatory.db');
 export const db = new Database(DB_PATH, { create: true });
 db.run('PRAGMA journal_mode = WAL;');
 db.run('PRAGMA synchronous = NORMAL;');

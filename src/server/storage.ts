@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const DATA_DIR = path.join(import.meta.dir, '..', '..', 'data');
+// OBS_DATA_DIR lets tests and benchmarks point at a scratch directory.
+export const DATA_DIR = process.env.OBS_DATA_DIR
+  ? path.resolve(process.env.OBS_DATA_DIR)
+  : path.join(import.meta.dir, '..', '..', 'data');
 export const RAW_DIR = path.join(DATA_DIR, 'raw');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
