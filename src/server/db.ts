@@ -133,6 +133,11 @@ db.run(`
 
   CREATE INDEX IF NOT EXISTS idx_snapshots_source ON snapshots(source_id, version DESC);
   CREATE INDEX IF NOT EXISTS idx_snapshots_captured ON snapshots(source_id, captured_at DESC);
+  -- Covering index for the archive-size aggregate (COUNT + SUM(raw_bytes)).
+  -- raw_bytes sits AFTER records_json in the row, so it lives in overflow
+  -- pages: a plain table scan reads every blob (~GBs) just to sum one int.
+  -- Scanning this index answers the query without touching overflow pages.
+  CREATE INDEX IF NOT EXISTS idx_snapshots_raw_bytes ON snapshots(raw_bytes);
   CREATE INDEX IF NOT EXISTS idx_changes_source ON changes(source_id, detected_at DESC);
   CREATE INDEX IF NOT EXISTS idx_changes_detected ON changes(detected_at DESC);
   CREATE INDEX IF NOT EXISTS idx_alerts_source ON alerts(source_id);
