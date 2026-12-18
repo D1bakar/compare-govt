@@ -39,6 +39,7 @@ import {
   insertSnapshot,
   insertSource,
   listChanges,
+  listDueSources,
   listSnapshotsForSource,
   listSourceSummaries,
   listSources,
@@ -64,6 +65,7 @@ import {
 } from './parsers';
 import { validatePublicHttpUrl } from './security';
 import { readSnapshotRawText } from './storage';
+import { runPerKey, runPool } from './pool';
 
 export class InputError extends Error {}
 export class NotFoundError extends Error {}
@@ -73,6 +75,9 @@ const MAX_CUSTOM_BYTES = 8 * 1024 * 1024;
 const MAX_PAGINATION_PAGES = 10;
 const RETRY_DELAY_MS = 5 * 60 * 1000;
 const ROBOTS_TTL_MS = 30 * 60 * 1000;
+/** Global cap for concurrent source checks; at most one check per host at a time. */
+const SWEEP_CONCURRENCY = 16;
+const FETCH_ATTEMPTS = 3;
 const locks = new Set<string>();
 const robotsCache = new Map<string, { expiresAt: number; rules: { disallow: string[]; allow: string[] } }>();
 let sweeping = false;
@@ -83,6 +88,28 @@ function nowIso(): string {
 
 function addMinutes(iso: string, minutes: number): string {
   return new Date(new Date(iso).getTime() + minutes * 60_000).toISOString();
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Next check time with ±10 % jitter so thousands of sources sharing an
+ * interval do not become due in the same sweep (thundering herd).
+ */
+function jitteredNextCheck(iso: string, intervalMinutes: number): string {
+  const jitter = intervalMinutes * (Math.random() * 0.2 - 0.1);
+  return addMinutes(iso, Math.max(1, intervalMinutes + jitter));
+}
+
+/** Grouping key for sweep politeness: one concurrent check per host. */
+function hostKeyFor(source: Source): string {
+  try {
+    return new URL(source.url).host.toLowerCase();
+  } catch {
+    return source.id;
+  }
 }
 
 function parserConfig(source: Source): ParserConfig {
@@ -177,7 +204,10 @@ export interface FetchPayloadResult {
   contentType: string | null;
 }
 
-async function fetchSingle(
+/** Failure worth retrying (network blip, 429, 5xx); everything else fails fast. */
+class TransientFetchError extends Error {}
+
+async function fetchSingleOnce(
   url: string,
   maxBytes: number,
   conditional?: { etag?: string | null; lastModified?: string | null },
@@ -198,11 +228,11 @@ async function fetchSingle(
     });
   } catch (error: any) {
     const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
-    throw new Error(
-      timeout
-        ? 'The source took longer than 30 seconds to answer.'
-        : `Could not reach the source (${error?.message ?? 'network error'}).`,
-    );
+    if (timeout) {
+      // A 30s timeout already consumed the budget; retrying would triple it.
+      throw new Error('The source took longer than 30 seconds to answer.');
+    }
+    throw new TransientFetchError(`Could not reach the source (${error?.message ?? 'network error'}).`);
   }
 
   if (response.status === 304) {
@@ -214,6 +244,10 @@ async function fetchSingle(
       lastModified: response.headers.get('last-modified') ?? conditional?.lastModified ?? null,
       contentType: response.headers.get('content-type'),
     };
+  }
+
+  if (response.status === 429 || response.status >= 500) {
+    throw new TransientFetchError(`The source returned HTTP ${response.status}.`);
   }
 
   if (!response.ok) {
@@ -234,6 +268,22 @@ async function fetchSingle(
     lastModified: response.headers.get('last-modified'),
     contentType: response.headers.get('content-type'),
   };
+}
+
+/** fetchSingleOnce with exponential backoff for transient failures only. */
+async function fetchSingle(
+  url: string,
+  maxBytes: number,
+  conditional?: { etag?: string | null; lastModified?: string | null },
+): Promise<FetchPayloadResult> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetchSingleOnce(url, maxBytes, conditional);
+    } catch (error) {
+      if (!(error instanceof TransientFetchError) || attempt >= FETCH_ATTEMPTS) throw error;
+      await sleep(300 * 2 ** (attempt - 1) + Math.random() * 200);
+    }
+  }
 }
 
 function buildPaginatedUrl(baseUrl: string, mode: PaginationMode, pageSize: number, offset: number): string {
@@ -474,7 +524,7 @@ export async function checkSource(source: Source): Promise<CheckResult> {
       conditional,
     );
     const detectedAt = nowIso();
-    const nextCheckAt = addMinutes(detectedAt, source.intervalMinutes);
+    const nextCheckAt = jitteredNextCheck(detectedAt, source.intervalMinutes);
 
     if (fetched.notModified && latest) {
       updateSource(source.id, {
@@ -620,7 +670,9 @@ export async function bootstrap(): Promise<void> {
   await ensureBuiltins();
   const work = listSources()
     .filter((source) => source.builtin && !source.paused && snapshotCount(source.id) === 0)
-    .map(async (source) => {
+    .map((source) => ({ source }));
+  await runPerKey(work, (item) => hostKeyFor(item.source), SWEEP_CONCURRENCY, async ({ source }) => {
+    try {
       const requests = buildBackfillRequests(source);
       for (let i = 0; i < requests.length; i++) {
         await runBackfillRequest(source, requests[i], i, requests.length);
@@ -628,18 +680,20 @@ export async function bootstrap(): Promise<void> {
       const fresh = getSource(source.id) ?? source;
       const result = await checkSource(fresh);
       console.log(`[bootstrap] ${source.id}: ${result.result} — ${result.message}`);
-    });
-  await Promise.all(work);
+    } catch (error: any) {
+      console.warn(`[bootstrap] ${source.id} failed: ${error?.message ?? error}`);
+    }
+  });
 }
 
 export async function sweepDue(): Promise<CheckResult[]> {
   if (sweeping) return [];
-  const now = nowIso();
-  const due = listSources().filter((source) => !source.paused && (!source.nextCheckAt || source.nextCheckAt <= now));
+  const due = listDueSources(nowIso());
   if (due.length === 0) return [];
   sweeping = true;
   try {
-    return await Promise.all(due.map((source) => checkSource(source)));
+    // Bounded pool: ≤ SWEEP_CONCURRENCY checks in flight, ≤ 1 per host.
+    return await runPerKey(due, hostKeyFor, SWEEP_CONCURRENCY, checkSource);
   } finally {
     sweeping = false;
   }
@@ -647,7 +701,7 @@ export async function sweepDue(): Promise<CheckResult[]> {
 
 export async function checkAll(): Promise<CheckAllResult> {
   const sources = listSources().filter((source) => !source.paused);
-  const results = await Promise.all(sources.map((source) => checkSource(source)));
+  const results = await runPerKey(sources, hostKeyFor, SWEEP_CONCURRENCY, checkSource);
   return {
     results,
     changed: results.filter((r) => r.result === 'changed').length,
@@ -798,7 +852,7 @@ export async function createCustomSource(input: Record<string, unknown>): Promis
     status: 'live',
     lastCheckedAt: now,
     lastChangedAt: null,
-    nextCheckAt: addMinutes(now, intervalMinutes),
+    nextCheckAt: jitteredNextCheck(now, intervalMinutes),
     lastError: null,
     lastResult: 'new',
     createdAt: now,
@@ -853,7 +907,7 @@ export async function updateExistingSource(sourceId: string, input: Record<strin
     const n = Number(input.intervalMinutes);
     if (!Number.isFinite(n)) throw new InputError('Interval must be a number of minutes.');
     patch.intervalMinutes = Math.min(1440, Math.max(5, Math.round(n)));
-    patch.nextCheckAt = addMinutes(nowIso(), patch.intervalMinutes);
+    patch.nextCheckAt = jitteredNextCheck(nowIso(), patch.intervalMinutes);
   }
 
   if (!existing.builtin) {
